@@ -1,0 +1,26 @@
+# ============================================================
+# RAG Tabanlı NLP Projesi - Bağımlılıklar
+# ============================================================
+# Kurulum: pip install -r requirements.txt
+
+# --- LangChain Çekirdeği ---
+langchain>=0.2.0
+langchain-community>=0.2.0       # PDF/DOCX/MD loader'lar, ChromaDB entegrasyonu
+langchain-ollama>=0.1.0          # Ollama LLM entegrasyonu
+langchain-text-splitters>=0.2.0  # RecursiveCharacterTextSplitter (0.2+ ayrı pakette)
+
+# --- Vektör Veritabanı ---
+chromadb>=0.5.0                  # Yerel kalıcı vektör veritabanı
+
+# --- Embedding Modeli ---
+sentence-transformers>=2.7.0     # paraphrase-multilingual-MiniLM-L12-v2 (Türkçe destekli)
+
+# --- Belge Okuyucular ---
+pypdf>=4.0.0                     # PDF dosya okuma
+docx2txt>=0.8                    # .docx dosya okuma
+
+# --- CLI Arayüzü ---
+rich>=13.7.0                     # Renkli ve güzel terminal çıktıları
+
+# --- Masaüstü Arayüzü ---
+pyqt6>=6.6.0                     # Modern Qt6 tabanlı masaüstü GUI framework'ü
