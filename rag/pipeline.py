@@ -19,6 +19,10 @@ import os
 import shutil
 from typing import Dict, List, Tuple
 
+# ⚠ ÖNEMLİ: chromadb / jsonschema import edilmeden ÖNCE çalışmalı.
+# 'rfc3987_syntax' kaynaklı açılış çökmesini engelleyen uyumluluk kalkanı.
+from rag import _compat  # noqa: F401
+
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_community.vectorstores import Chroma
@@ -122,56 +126,10 @@ class RAGPipeline:
 
     # ── SORU-CEVAP (LCEL zinciri ile) ─────────────────────
 
-    def query(self, question: str, k: int = 5) -> Dict:
-        """
-        Modern LCEL (LangChain Expression Language) yaklaşımıyla RAG:
-
-          retriever.invoke(soru)
-              → ilgili chunk'lar
-              → prompt şablonuna yerleştir
-              → LLM'e gönder  (prompt | llm | parser)
-              → Türkçe yanıt
-
-        langchain.chains.RetrievalQA yerine doğrudan pipe (|) zinciri
-        kullanıldı; bu sayede langchain_core dışında hiçbir ek bağımlılık yok.
-
-        Returns:
-            dict: {
-                "answer"          : str   — LLM yanıtı,
-                "sources"         : list  — kaynak dosya adları,
-                "source_documents": list  — ham Document nesneleri
-            }
-        """
-        # ── Adım 1: İlgili chunk'ları ChromaDB'den çek + skor filtrele ──
-        # similarity_search_with_score; her chunk için (Document, L2_uzaklık)
-        # döndürür. Normalize edilmiş vektörlerde: benzerlik ≈ 1 - uzaklık
-        # Düşük uzaklık → yüksek benzerlik → alakalı chunk.
-        raw_results: List[Tuple[Document, float]] = (
-            self.vector_store.similarity_search_with_score(question, k=k)
-        )
-
-        # Eşik filtresi: benzerlik skoru SCORE_THRESHOLD'un altındaki
-        # chunk'ları bağlama dahil etme.
-        # Bu sayede k=10 verilse bile alakasız belgelerden chunk gelmez.
-        filtered = [
-            (doc, score)
-            for doc, score in raw_results
-            if (1.0 - score) >= SCORE_THRESHOLD   # benzerlik = 1 - L2_uzaklık
-        ]
-
-        # Hiç chunk geçemezse eşiği tamamen görmezden gel (en azından 1 tane al)
-        if not filtered:
-            filtered = raw_results[:1]
-
-        source_documents = [doc for doc, _ in filtered]
-
-        # ── Adım 2: Chunk metinlerini tek bağlam bloğuna birleştir ──
-        context = "\n\n".join(doc.page_content for doc in source_documents)
-
-        # ── Adım 3: Prompt şablonu ──────────────────────
-        # Kurallar halüsinasyonu azaltır: sadece verilen bağlamı kullan.
-        prompt_template = PromptTemplate.from_template(
-            """Sen yardımcı bir belge asistanısın.
+    # Prompt şablonu tek yerde tanımlı; hem normal hem akışlı (stream)
+    # yanıt aynı kuralları kullanır. Kurallar halüsinasyonu azaltır.
+    _PROMPT = PromptTemplate.from_template(
+        """Sen yardımcı bir belge asistanısın.
 Aşağıdaki bağlam bilgisini kullanarak soruyu YALNIZCA Türkçe olarak yanıtla.
 
 KURALLAR:
@@ -185,36 +143,102 @@ Bağlam:
 Soru: {question}
 
 Yanıt:"""
+    )
+
+    def retrieve(self, question: str, k: int = 5) -> Dict:
+        """
+        Sadece GERİ GETİRME (retrieval) adımı — LLM çağırmaz.
+
+        İlgili chunk'ları ChromaDB'den çeker, benzerlik eşiğiyle filtreler
+        ve LLM'e verilecek bağlam metnini hazırlar. Hem normal query()
+        hem de akışlı yanıt bu metodu paylaşır.
+
+        Returns:
+            dict: {
+                "context", "source_documents", "sources",
+                "source_scores", "chunks_used", "chunks_requested"
+            }
+        """
+        # similarity_search_with_score; her chunk için (Document, L2_uzaklık)
+        # döndürür. Normalize edilmiş vektörlerde: benzerlik ≈ 1 - uzaklık.
+        raw_results: List[Tuple[Document, float]] = (
+            self.vector_store.similarity_search_with_score(question, k=k)
         )
 
-        # ── Adım 4: LCEL zinciri — prompt | llm | parser ──
-        # StrOutputParser LLM çıktısını düz string'e çevirir.
-        chain  = prompt_template | self.llm | StrOutputParser()
-        answer = chain.invoke({"context": context, "question": question})
+        # Eşik filtresi: benzerlik SCORE_THRESHOLD altındaki chunk'ları at.
+        filtered = [
+            (doc, score)
+            for doc, score in raw_results
+            if (1.0 - score) >= SCORE_THRESHOLD
+        ]
+        # Hiçbiri geçemezse en azından en iyi 1 chunk'ı al.
+        if not filtered:
+            filtered = raw_results[:1]
 
-        # ── Adım 5: Kaynak dosyaları topla (tekrarsız) ──
+        source_documents = [doc for doc, _ in filtered]
+        context = "\n\n".join(doc.page_content for doc in source_documents)
+
+        # Tekrarsız kaynak dosya listesi
         sources: List[str] = []
         for doc in source_documents:
             src = doc.metadata.get("source_file", "Bilinmiyor")
             if src not in sources:
                 sources.append(src)
 
-        # Her kaynak için benzerlik skoru da döndür (UI'da göstermek için)
+        # Kaynak başına en yüksek benzerlik skoru (UI rozetleri için)
         source_scores: Dict[str, float] = {}
         for doc, score in filtered:
             fname = doc.metadata.get("source_file", "?")
-            sim   = round(1.0 - score, 3)
-            # Aynı dosyadan birden fazla chunk varsa en yüksek skoru tut
+            # L2 uzaklığı 1'i geçince benzerlik negatife düşebilir; 0'a kırp.
+            sim   = round(max(0.0, 1.0 - score), 3)
             if fname not in source_scores or sim > source_scores[fname]:
                 source_scores[fname] = sim
 
         return {
-            "answer"          : answer,
-            "sources"         : sources,
+            "context"         : context,
             "source_documents": source_documents,
-            "source_scores"   : source_scores,   # {"dosya.pdf": 0.82, ...}
+            "sources"         : sources,
+            "source_scores"   : source_scores,
             "chunks_used"     : len(source_documents),
             "chunks_requested": k,
+        }
+
+    def stream_answer(self, question: str, context: str):
+        """
+        Yanıtı TOKEN TOKEN akıtan bir üreteç (generator).
+
+        Kullanım:
+            ctx = pipeline.retrieve(soru, k)
+            for parca in pipeline.stream_answer(soru, ctx["context"]):
+                ekrana_ekle(parca)
+
+        OllamaLLM.stream() altında /api/generate akışını kullanır;
+        böylece yanıt beklemeden, oluştukça ekranda belirir.
+        """
+        chain = self._PROMPT | self.llm | StrOutputParser()
+        for token in chain.stream({"context": context, "question": question}):
+            yield token
+
+    def query(self, question: str, k: int = 5) -> Dict:
+        """
+        Tek seferde (akışsız) RAG yanıtı. retrieve() + LLM çağrısı.
+
+        Returns:
+            dict: { "answer", "sources", "source_documents",
+                    "source_scores", "chunks_used", "chunks_requested" }
+        """
+        ctx = self.retrieve(question, k=k)
+        chain  = self._PROMPT | self.llm | StrOutputParser()
+        answer = chain.invoke(
+            {"context": ctx["context"], "question": question}
+        )
+        return {
+            "answer"          : answer,
+            "sources"         : ctx["sources"],
+            "source_documents": ctx["source_documents"],
+            "source_scores"   : ctx["source_scores"],
+            "chunks_used"     : ctx["chunks_used"],
+            "chunks_requested": ctx["chunks_requested"],
         }
 
     # ── YÖNETİM ───────────────────────────────────────────
@@ -223,6 +247,52 @@ Yanıt:"""
         """ChromaDB'deki toplam chunk sayısını döndürür."""
         count = self.vector_store._collection.count()
         return {"total_chunks": count}
+
+    def list_files(self) -> Dict[str, int]:
+        """
+        İndexlenmiş her benzersiz dosyayı ve o dosyaya ait chunk sayısını
+        döndürür.  Örn: {"rapor.pdf": 42, "notlar.md": 7}
+
+        Sidebar dosya listesini ve "tek tek silme" özelliğini besler.
+        """
+        try:
+            res = self.vector_store._collection.get(include=["metadatas"])
+        except Exception:
+            return {}
+
+        counts: Dict[str, int] = {}
+        for meta in res.get("metadatas", []) or []:
+            name = (meta or {}).get("source_file")
+            if name:
+                counts[name] = counts.get(name, 0) + 1
+        # Alfabetik sıralı dön
+        return dict(sorted(counts.items()))
+
+    def delete_file(self, source_file: str) -> int:
+        """
+        Tek bir dosyaya ait TÜM chunk'ları ChromaDB'den siler.
+        Diğer dosyalara dokunmaz.
+
+        Args:
+            source_file: Silinecek dosyanın adı (örn. "rapor.pdf").
+
+        Returns:
+            int: Silinen chunk sayısı.
+        """
+        col = self.vector_store._collection
+        # Önce kaç chunk silineceğini öğren (geri bildirim için)
+        try:
+            before = col.get(where={"source_file": source_file})
+            n = len(before.get("ids", []) or [])
+        except Exception:
+            n = 0
+
+        if n == 0:
+            return 0
+
+        # Metadata filtresiyle hedefli silme
+        col.delete(where={"source_file": source_file})
+        return n
 
     def clear_all(self) -> None:
         """Tüm indexlenmiş verileri kalıcı olarak siler."""
@@ -232,48 +302,6 @@ Yanıt:"""
         # Boş veritabanıyla yeniden başlat
         self.vector_store = Chroma(
             persist_directory=CHROMA_PATH,
-            embedding_function=self.embeddings,
-            collection_name="rag_documents",
-        )
-doc.metadata.get("source_file", "Bilinmiyor")
-            if src not in sources:
-                sources.append(src)
-
-        # Her kaynak için benzerlik skoru da döndür (UI'da göstermek için)
-        source_scores: Dict[str, float] = {}
-        for doc, score in filtered:
-            fname = doc.metadata.get("source_file", "?")
-            sim   = round(1.0 - score, 3)
-            if fname not in source_scores or sim > source_scores[fname]:
-                source_scores[fname] = sim
-
-        return {
-            "answer"          : answer,
-            "sources"         : sources,
-            "source_documents": source_documents,
-            "source_scores"   : source_scores,
-            "chunks_used"     : len(source_documents),
-            "chunks_requested": k,
-        }
-
-    # ── YÖNETİM ───────────────────────────────────────────
-
-    def get_stats(self) -> Dict:
-        """ChromaDB'deki toplam chunk sayısını döndürür."""
-        count = self.vector_store._collection.count()
-        return {"total_chunks": count}
-
-    def clear_all(self) -> None:
-        """Tüm indexlenmiş verileri kalıcı olarak siler."""
-        import shutil, os
-        if os.path.exists(CHROMA_PATH):
-            shutil.rmtree(CHROMA_PATH)
-        self.vector_store = Chroma(
-            persist_directory=CHROMA_PATH,
-            embedding_function=self.embeddings,
-            collection_name="rag_documents",
-        )
-irectory=CHROMA_PATH,
             embedding_function=self.embeddings,
             collection_name="rag_documents",
         )

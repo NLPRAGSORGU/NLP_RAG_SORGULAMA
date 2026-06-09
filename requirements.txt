@@ -24,3 +24,10 @@ rich>=13.7.0                     # Renkli ve güzel terminal çıktıları
 
 # --- Masaüstü Arayüzü ---
 pyqt6>=6.6.0                     # Modern Qt6 tabanlı masaüstü GUI framework'ü
+
+# --- Uyumluluk / Çökme Önleyici ---
+# chromadb -> jsonschema, IRI format doğrulaması için bir RFC3987 paketine
+# bakar. Saf-python 'rfc3987' kuruluysa jsonschema onu kullanır ve kırık
+# 'rfc3987_syntax' paketine (eksik .lark dosyası → açılış çökmesi) hiç
+# dokunmaz. rag/_compat.py ayrıca çalışma zamanında ek koruma sağlar.
+rfc3987>=1.3.8

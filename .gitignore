@@ -1,0 +1,41 @@
+# ============================================================
+# .gitignore — RAG Belge Asistanı
+# ============================================================
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+
+# --- Sanal ortamlar ---
+.venv/
+venv/
+env/
+ENV/
+
+# --- PyInstaller derleme çıktıları ---
+build/
+dist/
+*.manifest
+
+# --- Uygulama verileri ve çıktıları ---
+# Kullanıcının indekslediği belge veritabanı (kişisel veri, paylaşılmaz)
+chroma_db/
+# Açılış hata günlüğü
+startup_error.log
+# Dışa aktarma çıktıları (uygulamadan kaydedilenler)
+yanit*.md
+yanit*.txt
+arama_sonuclari*.md
+arama_sonuclari*.csv
+
+# --- Dağıtım paketleri (GitHub Releases'e yüklenir, repoya değil) ---
+*.zip
+
+# --- Editör / işletim sistemi ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
